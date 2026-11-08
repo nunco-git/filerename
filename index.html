@@ -2,6 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>스마트 파일명 관리자</title>
   <!-- 제목/본문에 쓰이는 Pretendard 폰트를 실제로 불러온다 -->
   <link rel="stylesheet" as="style" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.css" integrity="sha384-2nNKoOPayicGa+aRguOQuiZP+RqQ4G3jalfDeOgftkKD7zBM2gJXTwcFqCZltdv0">
@@ -391,7 +392,45 @@
       .fn-row-inline { flex-direction: column; align-items: stretch; }
       .rule-cards-grid { grid-template-columns: 1fr; }
     }
-  </style>
+  
+/*mobile-fontfix*/
+@media (max-width:640px){
+.title-badge{font-size:14px !important}
+#userProfileInfo{font-size:14px !important}
+.login-features li{font-size:15px !important}
+.login-features .feat-icon{font-size:15px !important}
+.login-features strong{font-size:15px !important}
+.drop-sub{font-size:14px !important}
+/* 설정 프리셋: 관리자 기본 설정 / 저장하기 / 내가 저장한 설정 / 파일로 저장·불러오기 - 한 줄 4등분 레이아웃 */
+    .preset-desc-top{font-size:14px !important}
+.preset-col-title{font-size:14px !important}
+.result-tools .btn-lg-outline{font-size:15px !important}
+.result-tools #btnExportExcel{font-size:15px !important}
+.inline-item label{font-size:14px !important}
+input[type="text"], select{font-size:15px !important}
+.btn{font-size:15px !important}
+th, td{font-size:15px !important}
+.status-badge{font-size:14px !important}
+.btn-sm{font-size:14px !important}
+.default-tag{font-size:14px !important}
+.excel-header-paste{font-size:14px !important}
+.excel-header-result{font-size:14px !important}
+.excel-help{font-size:14px !important}
+.excel-help strong{font-size:15px !important}
+.excel-help code{font-size:14px !important}
+.excel-options{font-size:14px !important}
+.btn-sm-outline{font-size:14px !important}
+#excelPasteArea{font-size:15px !important}
+.excel-table-wrapper th{font-size:14px !important}
+.excel-table-wrapper td{font-size:15px !important}
+.excel-empty{font-size:14px !important}
+}
+
+/*mobile-fit*/
+@media (max-width:640px){h4,h4 span{white-space:normal !important}}
+
+@media (max-width:640px){.result-tools{flex-wrap:wrap;gap:6px}.result-tools input#bulkRemoveWord{width:100% !important;box-sizing:border-box}}
+</style>
 </head>
 <body>
 
@@ -3014,6 +3053,18 @@
     }
     window.updateButtonStates();
   })();
+</script>
+<script>/*mobile-fontfix-js*/
+(function(){try{if(!window.matchMedia||!matchMedia('(max-width:640px)').matches)return;var MIN=14;
+function fix(root){var list=[];if(root.nodeType!==1)return;list.push(root);var q=root.querySelectorAll('*');for(var i=0;i<q.length;i++)list.push(q[i]);
+for(var j=0;j<list.length;j++){var e=list[j];if(e.__mf||/^(SCRIPT|STYLE|SVG|CANVAS|PATH|G|LINE|RECT|CIRCLE|TEXT|TSPAN)$/i.test(e.tagName))continue;var has=false;for(var n=e.firstChild;n;n=n.nextSibling){if(n.nodeType===3&&n.nodeValue.trim()){has=true;break}}
+if(!has)continue;e.__mf=1;var f=parseFloat(getComputedStyle(e).fontSize);if(f>0&&f<MIN)e.style.setProperty('font-size',MIN+'px','important')}}
+function run(){fix(document.body)}
+var t=null;function later(){clearTimeout(t);t=setTimeout(run,300)}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();
+window.addEventListener('load',run);
+new MutationObserver(later).observe(document.documentElement,{childList:true,subtree:true,characterData:true});
+}catch(e){}})();
 </script>
 </body>
 </html>
