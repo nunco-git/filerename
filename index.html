@@ -3054,6 +3054,574 @@ th, td{font-size:15px !important}
     window.updateButtonStates();
   })();
 </script>
+<script>
+  // =========================================================================
+  // 🖼️ 영역 지정(스캔 위치) 추출
+  //  - 탐색방식에 "영역 지정(스캔 위치)"를 추가한다.
+  //  - 첫 번째 파일 미리보기에서 읽을 곳을 드래그로 네모 칸으로 지정하면,
+  //    그 칸의 위치를 "쪽 크기 대비 비율"로 저장하고
+  //    모든 스캔 파일(PDF·이미지)의 같은 비율 위치만 잘라 OCR 한다.
+  //  - 기준단어가 필요 없고, 지정한 칸만 읽으므로 전체 OCR보다 빠르다.
+  //  - 설정 프리셋 / 파일로 옮기기에도 함께 저장된다.
+  // =========================================================================
+  (function () {
+    const TARGET_LONG_SIDE = 3500;  // OCR용 렌더링 긴 변(A4 약 300dpi)
+    const MAX_LONG_SIDE = 5000;
+    const IMG_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.bmp'];
+    window.regionRules = window.regionRules || {};
+    let batchRunning = false;
+
+    const $ = id => document.getElementById(id);
+    const isPdf = f => f.name.toLowerCase().endsWith('.pdf');
+    const isImage = f => { const l = f.name.toLowerCase(); return IMG_EXTS.some(e => l.endsWith(e)); };
+
+    function newWhiteCanvas(w, h) {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w));
+      c.height = Math.max(1, Math.round(h));
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, c.width, c.height);
+      return c;
+    }
+
+    // PDF의 한 쪽 또는 이미지 파일을 캔버스로 그린다. (longSide: 목표 긴 변, maxSide: 이미지 최대 긴 변)
+    async function renderPage(file, pageNum, longSide, maxSide) {
+      if (isPdf(file)) {
+        const buf = await file.arrayBuffer();
+        const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+        try {
+          const n = Math.min(Math.max(1, parseInt(pageNum, 10) || 1), pdf.numPages);
+          const page = await pdf.getPage(n);
+          const v1 = page.getViewport({ scale: 1 });
+          const scale = Math.min(8, longSide / Math.max(v1.width, v1.height));
+          const vp = page.getViewport({ scale: scale });
+          const canvas = newWhiteCanvas(vp.width, vp.height);
+          await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+          return { canvas: canvas, numPages: pdf.numPages, page: n };
+        } finally {
+          try { pdf.destroy(); } catch (e) {}
+        }
+      }
+      const bmp = await createImageBitmap(file);
+      const long = Math.max(bmp.width, bmp.height);
+      let s = 1;
+      if (long < longSide) s = Math.min(3, longSide / long);
+      else if (long > maxSide) s = maxSide / long;
+      const canvas = newWhiteCanvas(bmp.width * s, bmp.height * s);
+      canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      if (bmp.close) bmp.close();
+      return { canvas: canvas, numPages: 1, page: 1 };
+    }
+
+    // ---- 전처리: 회색조+대비보정 / 이진화(Otsu), 사방에 흰 여백 추가 ----
+    function otsu(hist, total) {
+      let sum = 0;
+      for (let i = 0; i < 256; i++) sum += i * hist[i];
+      let sumB = 0, wB = 0, best = -1, thr = 128;
+      for (let i = 0; i < 256; i++) {
+        wB += hist[i];
+        if (!wB) continue;
+        const wF = total - wB;
+        if (!wF) break;
+        sumB += i * hist[i];
+        const mB = sumB / wB, mF = (sum - sumB) / wF;
+        const v = wB * wF * (mB - mF) * (mB - mF);
+        if (v > best) { best = v; thr = i; }
+      }
+      return thr;
+    }
+    function prepareCanvas(src, binarize) {
+      const w = src.width, h = src.height;
+      const img = src.getContext('2d').getImageData(0, 0, w, h);
+      const d = img.data;
+      const gray = new Uint8ClampedArray(w * h);
+      const hist = new Array(256).fill(0);
+      for (let i = 0, j = 0; j < gray.length; i += 4, j++) {
+        const v = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) | 0;
+        gray[j] = v; hist[v]++;
+      }
+      let thr = otsu(hist, gray.length);
+      thr = Math.max(120, Math.min(200, thr));
+      for (let j = 0, i = 0; j < gray.length; j++, i += 4) {
+        const v = binarize ? (gray[j] > thr ? 255 : 0) : Math.min(255, (gray[j] * 255 / 235) | 0);
+        d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
+      }
+      const out = newWhiteCanvas(w + 60, h + 60);
+      const tmp = document.createElement('canvas');
+      tmp.width = w; tmp.height = h;
+      tmp.getContext('2d').putImageData(img, 0, 0);
+      out.getContext('2d').drawImage(tmp, 30, 30);
+      return out;
+    }
+
+    // ---- Tesseract 워커 (언어별로 만들어 재사용, 작업이 끝나면 정리) ----
+    const workers = {};
+    function getWorker(lang) {
+      if (!workers[lang]) {
+        workers[lang] = Tesseract.createWorker(lang, 1, {}).catch(e => { delete workers[lang]; throw e; });
+      }
+      return workers[lang];
+    }
+    async function terminateWorkers() {
+      const keys = Object.keys(workers);
+      for (const k of keys) {
+        try { const w = await workers[k]; await w.terminate(); } catch (e) {}
+        delete workers[k];
+      }
+    }
+    const WL_ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-./';
+    const CHARSETS = {
+      auto:  { lang: 'kor+eng', wl: '' },
+      kor:   { lang: 'kor',     wl: '' },
+      alnum: { lang: 'eng',     wl: WL_ALNUM },
+      digit: { lang: 'eng',     wl: '0123456789' }
+    };
+    async function recognize(canvas, charset, lines) {
+      const cfg = CHARSETS[charset] || CHARSETS.auto;
+      const worker = await getWorker(cfg.lang);
+      await worker.setParameters({
+        tessedit_pageseg_mode: lines === 'multi' ? '6' : '7',
+        tessedit_char_whitelist: cfg.wl,
+        preserve_interword_spaces: '1',
+        user_defined_dpi: '300'
+      });
+      const { data } = await worker.recognize(canvas);
+      return { text: (data.text || '').trim(), conf: typeof data.confidence === 'number' ? data.confidence : 0 };
+    }
+
+    // 지정한 영역(비율)만 잘라 OCR 해서 한 줄 문자열로 돌려준다.
+    async function ocrRegion(file, region, pageCache) {
+      if (!file || !(isPdf(file) || isImage(file))) return '미확인';
+      const key = String(region.page || 1);
+      let rp = pageCache && pageCache[key];
+      if (!rp) {
+        rp = await renderPage(file, region.page || 1, TARGET_LONG_SIDE, MAX_LONG_SIDE);
+        if (pageCache) pageCache[key] = rp;
+      }
+      const W = rp.canvas.width, H = rp.canvas.height;
+      const sx = Math.min(W - 1, Math.max(0, Math.floor(region.x * W)));
+      const sy = Math.min(H - 1, Math.max(0, Math.floor(region.y * H)));
+      const sw = Math.max(8, Math.min(W - sx, Math.ceil(region.w * W)));
+      const sh = Math.max(8, Math.min(H - sy, Math.ceil(region.h * H)));
+      let crop = newWhiteCanvas(sw, sh);
+      crop.getContext('2d').drawImage(rp.canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+      if (sh < 90) { // 아주 얇은 칸은 확대해서 읽는다
+        const up = Math.min(3, 90 / sh);
+        const big = newWhiteCanvas(sw * up, sh * up);
+        big.getContext('2d').drawImage(crop, 0, 0, big.width, big.height);
+        crop = big;
+      }
+      let best = null;
+      for (const binarize of [false, true]) {
+        const r = await recognize(prepareCanvas(crop, binarize), region.charset, region.lines);
+        if (r.text && (!best || r.conf > best.conf)) best = r;
+        if (best && best.conf >= 70) break; // 충분히 확실하면 두 번째 방식은 생략
+      }
+      crop.width = 0;
+      if (!best) return '미확인';
+      let t = best.text.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ');
+      t = (typeof cleanValueV2 === 'function') ? cleanValueV2(t) : t.trim();
+      if (region.noSpace) t = t.replace(/\s+/g, '');
+      return t || '미확인';
+    }
+    window.ocrRegion = ocrRegion;
+
+    // =====================================================================
+    // 화면: 탐색방식 항목 추가 + 카드 안의 "영역 지정" 줄
+    // =====================================================================
+    const style = document.createElement('style');
+    style.textContent = [
+      '.rg-overlay{display:none;position:fixed;inset:0;z-index:10000;background:rgba(15,23,42,.65);align-items:center;justify-content:center;padding:12px;}',
+      '.rg-box{background:#fff;border-radius:14px;width:100%;max-width:980px;max-height:94vh;display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.35);overflow:hidden;animation:app-fade-in .25s ease;}',
+      '.rg-head{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid #e2e8f0;color:#9a3412;font-size:1.05rem;}',
+      '.rg-opts{display:flex;flex-wrap:wrap;gap:10px 16px;padding:10px 16px;font-size:13px;align-items:center;background:#f8fafc;border-bottom:1px solid #e2e8f0;}',
+      '.rg-opts label{display:flex;align-items:center;gap:6px;font-weight:600;color:#475569;}',
+      '.rg-opts select{width:auto;max-width:260px;}',
+      '.rg-opts input[type=number]{padding:5px 6px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;}',
+      '.rg-help{padding:8px 16px;font-size:12.5px;color:#64748b;line-height:1.55;}',
+      '.rg-view{flex:1;min-height:180px;overflow:auto;padding:0 16px 12px;text-align:center;}',
+      '.rg-wrap{position:relative;display:inline-block;width:min(100%,900px);line-height:0;cursor:crosshair;touch-action:none;user-select:none;border:1px solid #cbd5e1;background:#e2e8f0;}',
+      '.rg-wrap canvas{display:block;width:100%;height:auto;}',
+      '.rg-sel{display:none;position:absolute;border:2px solid #ef4444;background:rgba(239,68,68,.16);box-sizing:border-box;pointer-events:none;}',
+      '.rg-foot{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-top:1px solid #e2e8f0;font-size:13px;}',
+      '#rgTestResult{font-weight:700;color:#166534;word-break:break-all;}',
+      '.rg-status{font-size:12px;font-weight:600;color:#166534;}',
+      '.rg-status.warn{color:#b45309;}'
+    ].join('\n');
+    document.head.appendChild(style);
+
+    document.body.insertAdjacentHTML('beforeend',
+      '<div class="rg-overlay" id="rgModal"><div class="rg-box">' +
+        '<div class="rg-head"><strong id="rgTitle">🖼️ 읽을 영역 지정</strong><button type="button" class="btn-sm-outline" id="rgClose">✖ 닫기</button></div>' +
+        '<div class="rg-opts">' +
+          '<label>미리볼 파일 <select id="rgFile"></select></label>' +
+          '<label>쪽 <input type="number" id="rgPage" min="1" value="1" style="width:64px;"></label>' +
+          '<label>글자 종류 <select id="rgCharset">' +
+            '<option value="auto">한글+영어 (자동)</option><option value="kor">한글만</option>' +
+            '<option value="alnum">영어·숫자만 (예: 접수번호)</option><option value="digit">숫자만</option></select></label>' +
+          '<label>줄 <select id="rgLines"><option value="single">한 줄 (권장 · 정확도↑)</option><option value="multi">여러 줄 (공백으로 연결)</option></select></label>' +
+          '<label><input type="checkbox" id="rgNoSpace" checked> 공백 제거</label>' +
+        '</div>' +
+        '<div class="rg-help">💡 아래 그림에서 파일명으로 쓸 단어가 있는 곳을 마우스(또는 손가락)로 <b>드래그해서 네모 칸</b>을 그려주세요. 같은 위치를 모든 스캔 파일에서 읽습니다. 종이가 조금씩 틀어져 스캔될 수 있으니 <b>글자 둘레에 여백을 조금 두고</b> 지정하세요. 글자 종류를 맞추면(예: 숫자만) 인식이 훨씬 정확해집니다.</div>' +
+        '<div class="rg-view"><div class="rg-wrap" id="rgWrap"><canvas id="rgCanvas" width="10" height="10"></canvas><div class="rg-sel" id="rgSel"></div></div></div>' +
+        '<div class="rg-foot">' +
+          '<button type="button" class="btn-sm-outline" id="rgTest">🔍 이 칸 인식 테스트</button>' +
+          '<span id="rgTestResult"></span><span style="flex:1;"></span>' +
+          '<button type="button" class="btn-sm-outline" id="rgClear">🗑️ 영역 지우기</button>' +
+          '<button type="button" class="btn btn-indigo" id="rgOk">✔ 이 영역으로 지정</button>' +
+        '</div>' +
+      '</div></div>');
+
+    // ---- 미리보기 모달 동작 ----
+    let curN = null, curRegion = null, rgFiles = [], dragStart = null, loadSeq = 0;
+    const canvas = $('rgCanvas'), wrap = $('rgWrap'), sel = $('rgSel');
+
+    function drawSel() {
+      if (!curRegion) { sel.style.display = 'none'; return; }
+      sel.style.display = 'block';
+      sel.style.left = (curRegion.x * 100) + '%';
+      sel.style.top = (curRegion.y * 100) + '%';
+      sel.style.width = (curRegion.w * 100) + '%';
+      sel.style.height = (curRegion.h * 100) + '%';
+    }
+    function pointerPos(e) {
+      const r = canvas.getBoundingClientRect();
+      return {
+        x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+        y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))
+      };
+    }
+    wrap.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      dragStart = pointerPos(e);
+      curRegion = { x: dragStart.x, y: dragStart.y, w: 0, h: 0 };
+      try { wrap.setPointerCapture(e.pointerId); } catch (err) {}
+      $('rgTestResult').textContent = '';
+      drawSel();
+    });
+    wrap.addEventListener('pointermove', e => {
+      if (!dragStart) return;
+      const p = pointerPos(e);
+      curRegion = {
+        x: Math.min(dragStart.x, p.x), y: Math.min(dragStart.y, p.y),
+        w: Math.abs(p.x - dragStart.x), h: Math.abs(p.y - dragStart.y)
+      };
+      drawSel();
+    });
+    const endDrag = () => {
+      if (!dragStart) return;
+      dragStart = null;
+      if (curRegion && (curRegion.w < 0.004 || curRegion.h < 0.004)) curRegion = null; // 클릭만 한 경우
+      drawSel();
+    };
+    wrap.addEventListener('pointerup', endDrag);
+    wrap.addEventListener('pointercancel', endDrag);
+
+    async function loadPreview() {
+      const seq = ++loadSeq;
+      const file = rgFiles[parseInt($('rgFile').value, 10) || 0];
+      if (!file) return;
+      const pageEl = $('rgPage');
+      try {
+        const r = await renderPage(file, pageEl.value, 1400, 1400);
+        if (seq !== loadSeq) return;
+        canvas.width = r.canvas.width;
+        canvas.height = r.canvas.height;
+        canvas.getContext('2d').drawImage(r.canvas, 0, 0);
+        pageEl.max = r.numPages;
+        pageEl.value = r.page;
+        pageEl.disabled = !isPdf(file);
+      } catch (e) {
+        console.error(e);
+        alert('미리보기를 불러오지 못했습니다: ' + file.name);
+      }
+    }
+
+    function buildRegion() {
+      const rd = v => Math.round(v * 10000) / 10000;
+      return {
+        page: parseInt($('rgPage').value, 10) || 1,
+        x: rd(curRegion.x), y: rd(curRegion.y), w: rd(curRegion.w), h: rd(curRegion.h),
+        charset: $('rgCharset').value,
+        lines: $('rgLines').value,
+        noSpace: $('rgNoSpace').checked
+      };
+    }
+
+    window.openRegionPicker = async function (n) {
+      rgFiles = fileQueue.filter(it => isPdf(it.file) || isImage(it.file)).map(it => it.file);
+      if (rgFiles.length === 0) {
+        alert('먼저 스캔한 PDF 또는 이미지 파일을 올려주세요.\n(영역을 지정할 때 첫 번째 파일을 미리보기로 사용합니다.)');
+        return;
+      }
+      curN = n;
+      const fs = $('rgFile');
+      fs.innerHTML = '';
+      rgFiles.forEach((f, i) => {
+        const o = document.createElement('option');
+        o.value = i; o.textContent = f.name;
+        fs.appendChild(o);
+      });
+      const saved = window.regionRules[n];
+      curRegion = saved ? { x: saved.x, y: saved.y, w: saved.w, h: saved.h } : null;
+      $('rgPage').value = saved ? (saved.page || 1) : 1;
+      $('rgCharset').value = saved ? (saved.charset || 'auto') : 'auto';
+      $('rgLines').value = saved ? (saved.lines || 'single') : 'single';
+      $('rgNoSpace').checked = saved ? saved.noSpace !== false : true;
+      $('rgTitle').textContent = '🖼️ 추출 위치 ' + n + ' — 읽을 영역 지정';
+      $('rgTestResult').textContent = '';
+      drawSel();
+      $('rgModal').style.display = 'flex';
+      await loadPreview();
+    };
+    function closePicker() {
+      $('rgModal').style.display = 'none';
+      if (!batchRunning) terminateWorkers();
+    }
+    $('rgClose').addEventListener('click', closePicker);
+    $('rgModal').addEventListener('mousedown', e => { if (e.target === $('rgModal')) closePicker(); });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('rgModal').style.display === 'flex') closePicker(); });
+    $('rgFile').addEventListener('change', () => { $('rgPage').value = 1; loadPreview(); });
+    $('rgPage').addEventListener('change', loadPreview);
+
+    $('rgTest').addEventListener('click', async () => {
+      if (!curRegion) { alert('먼저 미리보기 그림 위에서 드래그해서 영역을 지정해주세요.'); return; }
+      const file = rgFiles[parseInt($('rgFile').value, 10) || 0];
+      const out = $('rgTestResult');
+      const btn = $('rgTest');
+      btn.disabled = true;
+      out.style.color = '#92400e';
+      out.textContent = '인식 중… (처음에는 언어 데이터를 받느라 시간이 걸립니다)';
+      try {
+        const v = await ocrRegion(file, buildRegion(), null);
+        out.style.color = v === '미확인' ? '#b91c1c' : '#166534';
+        out.textContent = v === '미확인' ? '❌ 읽지 못했습니다. 칸이나 글자 종류를 바꿔보세요.' : '✅ 인식 결과: ' + v;
+      } catch (e) {
+        console.error(e);
+        out.style.color = '#b91c1c';
+        out.textContent = '❌ 인식 중 오류가 발생했습니다.';
+      }
+      btn.disabled = false;
+    });
+    $('rgClear').addEventListener('click', () => {
+      curRegion = null;
+      delete window.regionRules[curN];
+      $('rgTestResult').textContent = '';
+      drawSel();
+      updateRegionUI(curN);
+    });
+    $('rgOk').addEventListener('click', () => {
+      if (!curRegion) { alert('미리보기 그림 위에서 드래그해서 읽을 영역을 먼저 그려주세요.'); return; }
+      window.regionRules[curN] = buildRegion();
+      const dirEl = $('dir' + curN);
+      if (dirEl && dirEl.value !== 'region') dirEl.value = 'region';
+      updateRegionUI(curN);
+      closePicker();
+    });
+
+    // ---- 각 추출 위치 카드: 탐색방식 항목 추가 + "영역 지정" 줄 ----
+    function regionText(rg) {
+      const pct = v => Math.round(v * 100);
+      return '✅ ' + rg.page + '쪽 · 가로 ' + pct(rg.x) + '~' + pct(rg.x + rg.w) + '% · 세로 ' + pct(rg.y) + '~' + pct(rg.y + rg.h) + '%';
+    }
+    function updateRegionUI(n) {
+      const dirEl = $('dir' + n), row = $('regionRow' + n);
+      if (!dirEl || !row) return;
+      const on = dirEl.value === 'region';
+      row.style.display = on ? '' : 'none';
+      const keyGroup = $('key' + n).closest('.inline-item-grow');
+      if (keyGroup) keyGroup.style.display = on ? 'none' : '';
+      const subRow = $('idx' + n).closest('.rule-card-row');
+      if (subRow) subRow.style.display = on ? 'none' : '';
+      if (on) { const b = $('betweenRow' + n); if (b) b.style.display = 'none'; }
+      const st = $('regionStatus' + n);
+      const rg = window.regionRules[n];
+      st.textContent = rg ? regionText(rg) : '⚠️ 영역을 지정해주세요';
+      st.className = 'rg-status' + (rg ? '' : ' warn');
+      const btn = $('regionBtn' + n);
+      if (btn) btn.textContent = rg ? '🖼️ 영역 다시 지정' : '🖼️ 영역 지정';
+    }
+    window.updateRegionUI = updateRegionUI;
+
+    for (let n = 1; n <= 9; n++) {
+      const dirEl = $('dir' + n), between = $('betweenRow' + n);
+      if (!dirEl || !between) continue;
+      if (!dirEl.querySelector('option[value="region"]')) {
+        dirEl.add(new Option('🖼️ 영역 지정(스캔 위치)', 'region'));
+      }
+      const row = document.createElement('div');
+      row.className = 'rule-card-row';
+      row.id = 'regionRow' + n;
+      row.style.display = 'none';
+      row.innerHTML = '<div class="rule-card-title-spacer"></div>' +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0;">' +
+        '<button type="button" class="btn-sm-outline" id="regionBtn' + n + '" onclick="openRegionPicker(' + n + ')">🖼️ 영역 지정</button>' +
+        '<span class="rg-status" id="regionStatus' + n + '"></span></div>';
+      between.parentNode.insertBefore(row, between.nextSibling);
+      updateRegionUI(n);
+    }
+
+    // 탐색방식을 바꿀 때 영역 줄 표시를 함께 갱신
+    const baseToggle = window.toggleBetweenInput;
+    window.toggleBetweenInput = function (n) { baseToggle(n); updateRegionUI(n); };
+
+    // ---- 설정 프리셋 / 파일 옮기기에 영역 정보도 함께 저장·복원 ----
+    const baseCollect = window.collectCurrentSettings;
+    window.collectCurrentSettings = function () {
+      const s = baseCollect();
+      (s.rules || []).forEach((r, i) => {
+        const rg = window.regionRules[i + 1];
+        if (r.dir === 'region' && rg) r.region = JSON.parse(JSON.stringify(rg));
+      });
+      return s;
+    };
+    const baseApply = window.applySettingsObject;
+    window.applySettingsObject = function (settings) {
+      baseApply(settings);
+      if (!settings) return;
+      let lastRegion = 0;
+      (settings.rules || []).forEach((r, i) => {
+        const n = i + 1;
+        if (n > 9) return;
+        if (r && r.dir === 'region') {
+          lastRegion = n;
+          if (r.region) window.regionRules[n] = r.region; else delete window.regionRules[n];
+        } else {
+          delete window.regionRules[n];
+        }
+      });
+      if (lastRegion > (window.activeRuleCount || 3)) setRuleCount(lastRegion);
+      for (let n = 1; n <= 9; n++) updateRegionUI(n);
+    };
+
+    // =====================================================================
+    // 실행: 기존 runBatchProcess에 "영역 지정" 처리를 더한 버전
+    //  - 영역 지정 위치만 쓰는 경우, 파일 전체 OCR을 건너뛰어 훨씬 빠르다.
+    // =====================================================================
+    async function runBatchProcess(mode = 'all') {
+      const commonWord = $('commonWord').value.trim();
+      const commonPos = $('commonPos').value;
+      const fnKey = $('fnKey').value.trim();
+      const fnMode = $('fnMode').value;
+
+      const ruleCount = window.activeRuleCount || 3;
+      const rules = [];
+      for (let n = 1; n <= ruleCount; n++) {
+        const keyEl = $('key' + n), dirEl = $('dir' + n), idxEl = $('idx' + n), rangeEl = $('range' + n), keyEndEl = $('keyEnd' + n);
+        if (!keyEl || !dirEl || !idxEl || !rangeEl) continue;
+        rules.push({
+          pos: n,
+          key: keyEl.value.trim(),
+          dir: dirEl.value,
+          idx: idxEl.value,
+          range: rangeEl.value,
+          keyEnd: keyEndEl ? keyEndEl.value.trim() : '',
+          region: dirEl.value === 'region' ? (window.regionRules[n] || null) : null
+        });
+      }
+      const missing = rules.filter(r => r.dir === 'region' && !r.region).map(r => r.pos);
+      if (missing.length) {
+        alert('추출 위치 ' + missing.join(', ') + '번: "🖼️ 영역 지정" 버튼으로 읽을 영역을 먼저 지정해주세요.');
+        return;
+      }
+
+      btnRun.disabled = true;
+      btnRe.disabled = true;
+      btnSelRe.disabled = true;
+      btnZip.disabled = true;
+      batchRunning = true;
+      // 기준단어 방식(전체 텍스트 읽기)이 필요한 위치가 하나라도 있을 때만 전체 텍스트를 추출한다
+      const needText = rules.some(r => r.dir !== 'region' && r.key);
+
+      try {
+        for (const item of fileQueue) {
+          if (mode === 'all' && item.status === 'success') continue;
+          if (mode === 'selected' && !item.selected) continue;
+          item.status = 'processing';
+          renderTable();
+          const pageCache = {};
+          try {
+            if (needText && (!item.extractedText || mode === 'reAll' || mode === 'selected')) {
+              const lower = item.file.name.toLowerCase();
+              if (lower.endsWith('.pdf')) {
+                item.extractedText = await extractPdfText(item.file);
+                if (item.extractedText.trim().length < 20 && window.Tesseract) {
+                  item.status = 'ocr';
+                  renderTable();
+                  item.extractedText = await extractPdfOCR(item.file);
+                }
+              } else if (lower.endsWith('.hwpx')) {
+                item.extractedText = await extractHwpxText(item.file);
+              } else if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || lower.endsWith('.xls')) {
+                item.extractedText = await extractXlsxText(item.file);
+              } else if (IMG_EXTS.some(ext => lower.endsWith(ext))) {
+                item.extractedText = await extractImageOCR(item.file);
+              }
+            }
+
+            const vals = [];
+            for (const rule of rules) {
+              if (rule.dir === 'region') {
+                item.status = 'ocr';
+                renderTable();
+                vals.push(await ocrRegion(item.file, rule.region, pageCache));
+              } else {
+                vals.push(parseTextByRule(item.extractedText, rule));
+              }
+            }
+
+            const removeWordEl = $('bulkRemoveWord');
+            const removeWord = removeWordEl ? removeWordEl.value.trim() : '';
+            if (removeWord) {
+              for (let vi = 0; vi < vals.length; vi++) {
+                const v = vals[vi];
+                if (v && v !== '미확인' && v.indexOf(removeWord) !== -1) {
+                  vals[vi] = v.split(removeWord).join('').trim();
+                }
+              }
+            }
+            item.vals = vals;
+
+            const dotIdx = item.file.name.lastIndexOf('.');
+            const ext = dotIdx === -1 ? '' : item.file.name.substring(dotIdx);
+            const baseNoExt = dotIdx === -1 ? item.file.name : item.file.name.slice(0, dotIdx);
+            const trimmedBase = trimFileName(baseNoExt, fnKey, fnMode);
+
+            let valsClean = vals
+              .map(v => v ? v.trim().replace(/^[_]+|[_]+$/g, '') : '')
+              .filter(v => v !== '' && v !== '미확인');
+
+            if (commonWord !== '') {
+              const trimmedCommon = commonWord.replace(/^[_]+|[_]+$/g, '');
+              if (commonPos === 'prefix') valsClean.unshift(trimmedCommon);
+              else valsClean.push(trimmedCommon);
+            }
+
+            if (valsClean.length > 0) {
+              const joined = valsClean.join('_');
+              item.newName = trimmedBase ? '[' + joined + ']_' + trimmedBase + ext : '[' + joined + ']' + ext;
+            } else {
+              item.newName = trimmedBase ? trimmedBase + ext : item.file.name;
+            }
+            item.status = 'success';
+          } catch (e) {
+            console.error(e);
+            item.status = 'error';
+          } finally {
+            Object.keys(pageCache).forEach(k => { try { pageCache[k].canvas.width = 0; } catch (e) {} });
+          }
+          renderTable();
+        }
+      } finally {
+        batchRunning = false;
+        terminateWorkers();
+        updateButtonStates();
+      }
+    }
+    window.runBatchProcess = runBatchProcess;
+  })();
+</script>
 <script>/*mobile-fontfix-js*/
 (function(){try{if(!window.matchMedia||!matchMedia('(max-width:640px)').matches)return;var MIN=14;
 function fix(root){var list=[];if(root.nodeType!==1)return;list.push(root);var q=root.querySelectorAll('*');for(var i=0;i<q.length;i++)list.push(q[i]);
