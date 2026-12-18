@@ -2684,10 +2684,11 @@ th, td{font-size:15px !important}
         ctx.putImageData(out, 0, 0);
         return c;
       }
-      return {
-        gray: toCanvas(j => stretched[j]),
-        bin: toCanvas(j => (gray[j] > thr ? 255 : 0))
-      };
+      // 이진화본은 3번째 읽기에서만 쓰이므로, 실제로 필요할 때 만든다(일찍 끝나면 만들 필요 없음)
+      const result = { gray: toCanvas(j => stretched[j]) };
+      let binCache = null;
+      Object.defineProperty(result, 'bin', { get() { return binCache || (binCache = toCanvas(j => (gray[j] > thr ? 255 : 0))); } });
+      return result;
     }
 
     // OCR 결과 정리: 전각 콜론 통일, 잡음 제거
@@ -2814,16 +2815,30 @@ th, td{font-size:15px !important}
     }
 
     // 캔버스(=쪽)들을 전처리 후 모든 조합으로 인식
-    async function ocrCanvases(canvases) {
+    // opts.accept(text): 지금까지 읽은 결과로 필요한 기준단어를 모두 찾았으면 true -> 남은 읽기를 건너뜀
+    // opts.digitPosFor(text): 그 글에 쓸 "영어·숫자 위주 인식 위치"(기본은 화면에서 고른 값)
+    async function ocrCanvases(canvases, opts) {
+      opts = opts || {};
       const passData = OCR.passes.map(() => ({ texts: [], words: [], confs: [] }));
-      const pageVariants = [];
-      for (const src of canvases) {
-        const variants = makeVariants(src);
-        pageVariants.push(variants);
-        for (let k = 0; k < OCR.passes.length; k++) {
-          const p = OCR.passes[k];
+      const pageVariants = canvases.map(src => makeVariants(src));
+      function buildCands() {
+        return passData
+          .map((r, k) => ({ k: k, r: r }))
+          .filter(c => c.r.texts.length > 0)
+          .map(c => ({
+            k: c.k,
+            raw: c.r.texts,
+            text: normalizeOcrText(c.r.texts.join('\n')),
+            conf: c.r.confs.reduce((a, b) => a + b, 0) / c.r.confs.length
+          }))
+          .filter(c => c.text.trim().length > 0)
+          .sort((a, b) => b.conf - a.conf);
+      }
+      for (let k = 0; k < OCR.passes.length; k++) {
+        const p = OCR.passes[k];
+        for (let pi = 0; pi < pageVariants.length; pi++) {
           try {
-            const r = await recognizeCanvas(variants[p.variant], p.lang, p.psm);
+            const r = await recognizeCanvas(pageVariants[pi][p.variant], p.lang, p.psm);
             passData[k].texts.push(r.text);
             passData[k].words.push(r.words);
             passData[k].confs.push(r.conf);
@@ -2831,25 +2846,28 @@ th, td{font-size:15px !important}
             console.error('OCR 실패', p, e);
           }
         }
+        // 일찍 끝내기: 첫 번째(또는 두 번째) 읽기만으로 필요한 기준단어가 다 잡히면 나머지 읽기는 생략한다
+        if (typeof opts.accept === 'function' && k < OCR.passes.length - 1) {
+          try {
+            const c = buildCands();
+            if (c.length) {
+              const prim = c[0].text;
+              const al = c.slice(1).map(x => x.text).filter(t => t !== prim);
+              if (al.length) altTextMap.set(prim, al);
+              if (opts.accept(prim)) break;
+            }
+          } catch (e) { console.error(e); }
+        }
       }
-      const cands = passData
-        .map((r, k) => ({ k: k, r: r }))
-        .filter(c => c.r.texts.length > 0)
-        .map(c => ({
-          k: c.k,
-          raw: c.r.texts,
-          text: normalizeOcrText(c.r.texts.join('\n')),
-          conf: c.r.confs.reduce((a, b) => a + b, 0) / c.r.confs.length
-        }))
-        .filter(c => c.text.trim().length > 0)
-        .sort((a, b) => b.conf - a.conf);
+      const cands = buildCands();
       if (cands.length === 0) return '';
       const primary = cands[0].text;
       const alts = cands.slice(1).map(c => c.text).filter(t => t !== primary);
       if (alts.length) altTextMap.set(primary, alts);
 
       // 영어·숫자 위주 인식 위치가 선택되어 있을 때만 재인식(시간이 더 걸림)
-      if ((window.digitRulePos || 0) > 0) {
+      const digitPos = typeof opts.digitPosFor === 'function' ? (opts.digitPosFor(primary) || 0) : (window.digitRulePos || 0);
+      if (digitPos > 0) {
         try {
           const best = cands[0];
           const pages = [];
@@ -2895,15 +2913,15 @@ th, td{font-size:15px !important}
     }
 
     // ---- 기존 함수 덮어쓰기 ----
-    window.extractPdfOCR = async function (file) {
+    window.extractPdfOCR = async function (file, opts) {
       if (!window.pdfjsLib || !window.Tesseract) return '';
       const canvases = await renderPdfPages(file);
-      return await ocrCanvases(canvases);
+      return await ocrCanvases(canvases, opts);
     };
-    window.extractImageOCR = async function (file) {
+    window.extractImageOCR = async function (file, opts) {
       if (!window.Tesseract) return '';
       const canvas = await imageFileToCanvas(file);
-      return await ocrCanvases([canvas]);
+      return await ocrCanvases([canvas], opts);
     };
 
     // ---- 기준단어 못 찾으면 보조 OCR 텍스트에서 재시도 ----
@@ -3605,6 +3623,48 @@ th, td{font-size:15px !important}
       const screenRemoveEl = $('bulkRemoveWord');
       const screenRemoveWord = screenRemoveEl ? screenRemoveEl.value.trim() : '';
       let maxUsedRules = 0;
+      // 수료증 종류가 정해지면 그 프리셋의 설정을 만든다 (자동 인식 + OCR 일찍 끝내기에서 같이 사용)
+      const presetEff = name => {
+        const p = window.ADMIN_PRESETS[name];
+        const cnt = Math.min(9, Math.max(3, p.activeRuleCount || 3));
+        return {
+          commonWord: String(p.commonWord || '').trim(),
+          commonPos: p.commonPos || 'prefix',
+          fnKey: String(p.fnKey || '').trim(),
+          fnMode: p.fnMode || 'removeAll',
+          rules: (p.rules || []).slice(0, cnt).map((r, i) => ({
+            pos: i + 1,
+            key: String(r.key || '').trim(),
+            dir: r.dir || 'after',
+            idx: r.idx || '1',
+            range: r.range || 'word',
+            keyEnd: String(r.keyEnd || '').trim(),
+            region: null
+          })),
+          removeWord: String(p.bulkRemoveWord || '').trim() || screenRemoveWord,
+          digitRulePos: p.digitRulePos || 0
+        };
+      };
+      // OCR 옵션: 필요한 기준단어를 다 찾으면 남은 읽기를 건너뛰고, 숫자 재인식 위치는 인식된 수료증 기준으로 정한다
+      const ocrOpts = {
+        accept: text => {
+          let rs = rules;
+          if (autoOn) {
+            const hit = window.detectAdminPreset(text);
+            if (!hit) return false;
+            rs = presetEff(hit.name).rules;
+          }
+          const need = rs.filter(r => r.dir !== 'region' && r.key);
+          return need.length > 0 && need.every(r => window.parseTextByRule(text, r) !== '미확인');
+        },
+        digitPosFor: text => {
+          if (autoOn) {
+            const hit = window.detectAdminPreset(text);
+            if (hit) return presetEff(hit.name).digitRulePos;
+          }
+          return screenDigit;
+        }
+      };
       // 자동 인식을 켜면 수료증 종류를 알아내기 위해 파일 전체 글자를 항상 읽는다
       const needText = autoOn || rules.some(r => r.dir !== 'region' && r.key);
 
@@ -3615,7 +3675,6 @@ th, td{font-size:15px !important}
           item.status = 'processing';
           renderTable();
           const pageCache = {};
-          let ocrUsed = false;
           try {
             if (needText && (!item.extractedText || mode === 'reAll' || mode === 'selected')) {
               const lower = item.file.name.toLowerCase();
@@ -3623,17 +3682,15 @@ th, td{font-size:15px !important}
                 item.extractedText = await extractPdfText(item.file);
                 if (item.extractedText.trim().length < 20 && window.Tesseract) {
                   item.status = 'ocr';
-                  ocrUsed = true;
                   renderTable();
-                  item.extractedText = await extractPdfOCR(item.file);
+                  item.extractedText = await extractPdfOCR(item.file, ocrOpts);
                 }
               } else if (lower.endsWith('.hwpx')) {
                 item.extractedText = await extractHwpxText(item.file);
               } else if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || lower.endsWith('.xls')) {
                 item.extractedText = await extractXlsxText(item.file);
               } else if (IMG_EXTS.some(ext => lower.endsWith(ext))) {
-                ocrUsed = true;
-                item.extractedText = await extractImageOCR(item.file);
+                item.extractedText = await extractImageOCR(item.file, ocrOpts);
               }
             }
 
@@ -3643,36 +3700,9 @@ th, td{font-size:15px !important}
             if (autoOn) {
               const hit = item.extractedText ? window.detectAdminPreset(item.extractedText) : null;
               if (hit) {
-                const p = window.ADMIN_PRESETS[hit.name];
-                const cnt = Math.min(9, Math.max(3, p.activeRuleCount || 3));
-                const pr = (p.rules || []).slice(0, cnt).map((r, i) => ({
-                  pos: i + 1,
-                  key: String(r.key || '').trim(),
-                  dir: r.dir || 'after',
-                  idx: r.idx || '1',
-                  range: r.range || 'word',
-                  keyEnd: String(r.keyEnd || '').trim(),
-                  region: null
-                }));
-                eff = {
-                  commonWord: String(p.commonWord || '').trim(),
-                  commonPos: p.commonPos || 'prefix',
-                  fnKey: String(p.fnKey || '').trim(),
-                  fnMode: p.fnMode || 'removeAll',
-                  rules: pr,
-                  removeWord: String(p.bulkRemoveWord || '').trim() || screenRemoveWord,
-                  digitRulePos: p.digitRulePos || 0
-                };
+                eff = presetEff(hit.name);
+                const pr = eff.rules;
                 item.autoPreset = hit.name;
-                // 스캔본(OCR)이면, 그 수료증이 쓰는 "영어·숫자 위주 인식 위치"로 다시 읽어 정확도를 맞춘다
-                if (ocrUsed && eff.digitRulePos > 0 && eff.digitRulePos !== window.digitRulePos) {
-                  window.digitRulePos = eff.digitRulePos;
-                  item.status = 'ocr';
-                  renderTable();
-                  item.extractedText = item.file.name.toLowerCase().endsWith('.pdf')
-                    ? await extractPdfOCR(item.file)
-                    : await extractImageOCR(item.file);
-                }
                 let lastUsed = 0;
                 pr.forEach(r => { if (r.key) lastUsed = r.pos; });
                 lastUsed = Math.max(lastUsed, eff.digitRulePos);
